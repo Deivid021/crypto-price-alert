@@ -5,7 +5,6 @@ import me.deivid.crypto_price_alert.model.CryptoPrice;
 import me.deivid.crypto_price_alert.model.UserAlert;
 import me.deivid.crypto_price_alert.repository.CryptoPriceRepository;
 import me.deivid.crypto_price_alert.repository.UserAlertRepository;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -18,17 +17,25 @@ import java.util.List;
 @Component
 public class BinanceTask {
 
-    @Autowired
-    private CryptoPriceRepository cryptoPriceRepository;
+    private final CryptoPriceRepository cryptoPriceRepository;
+    private final UserAlertRepository userAlertRepository;
+    private final EmailService emailService;
+    private final PriceAlertService priceAlertService;
+    private final PriceCacheService priceCacheService;
 
-    @Autowired
-    private UserAlertRepository userAlertRepository;
-
-    @Autowired
-    private EmailService emailService;
-
-    @Autowired
-    private PriceAlertService priceAlertService;
+    public BinanceTask (
+            CryptoPriceRepository cryptoPriceRepository,
+            UserAlertRepository userAlertRepository,
+            EmailService emailService,
+            PriceAlertService priceAlertService,
+            PriceCacheService priceCacheService
+    ) {
+        this.cryptoPriceRepository = cryptoPriceRepository;
+        this.userAlertRepository = userAlertRepository;
+        this.emailService = emailService;
+        this.priceAlertService = priceAlertService;
+        this.priceCacheService = priceCacheService;
+    }
 
     private static final Logger logger =
             LoggerFactory.getLogger(BinanceTask.class);
@@ -89,6 +96,13 @@ public class BinanceTask {
             cryptoPriceRepository.save(entityCryptoPrice);
             logger.info(
                     "Salvo no banco a moeda: {} com o preço: {}",
+                    symbolCurrent,
+                    priceCurrent
+            );
+
+            priceCacheService.savePrice(symbolCurrent, priceCurrent);
+            logger.info(
+                    "Salvo no cache do redis a moeda: {} com o preço: {}",
                     symbolCurrent,
                     priceCurrent
             );
