@@ -1,74 +1,93 @@
-# crypto-price-alert
+# Crypto Price Alert
 
-Bot que monitora preços de criptomoedas na Binance e envia um alerta por email quando o preço de um símbolo atinge o limite definido pelo usuário.
+Sistema de monitoramento de criptomoedas com disparo de alertas por e-mail. Você cadastra um alerta com o símbolo, preço-limite e direção (subiu até X ou caiu até X), e o sistema avisa quando a condição for atingida.
 
 ## Como funciona
 
-1. O usuário cadastra um alerta via API informando símbolo (ex: `BTCUSDT`), preço limite, tipo de alerta (`UP` ou `DOWN`) e o email de destino.
-2. A cada 10 segundos, uma tarefa agendada (`BinanceTask`) consulta a API pública da Binance para cada símbolo que possui pelo menos um alerta ativo.
-3. Para cada alerta ativo daquele símbolo, verifica se o preço atual cruzou o `priceLimit` na direção esperada (`UP`: preço atual >= limite; `DOWN`: preço atual <= limite).
-4. Se cruzou, dispara um email de notificação e desativa o alerta (`active=false`), evitando reenvio a cada ciclo.
-5. O preço consultado também é salvo no banco (`crypto_price`) como histórico.
+1. Você cria um alerta via API REST informando símbolo, preço-limite, tipo (`UP` ou `DOWN`) e e-mail
+2. A cada 10 segundos, o sistema consulta o preço atual na Binance
+3. Quando o preço atinge o limite, um e-mail é enviado e o alerta é desativado automaticamente
+4. Todo preço consultado é salvo no PostgreSQL (histórico) e cacheado no Redis (último preço + timestamp)
 
 ## Stack
 
-- Java 21 + Spring Boot 3.5 (Web, Data JPA, Mail)
-- PostgreSQL
-- Lombok
+- **Java 21** + **Spring Boot 3.5**
+- **PostgreSQL 16** — persistência de alertas e histórico de preços
+- **Redis 7** — cache do último preço por símbolo
+- **Spring Mail** — notificações via SMTP do Gmail
+- **Binance API** — cotações em tempo real (`/api/v3/ticker/price`)
+- **Docker Compose** — sobe Postgres e Redis localmente
 
-## Rodando localmente
+## Endpoints
 
-### 1. Banco de dados
+| Método | Rota | Descrição |
+|--------|------|-----------|
+| `POST` | `/alerts` | Cria um novo alerta |
+| `GET` | `/alerts` | Lista todos os alertas |
+| `GET` | `/alerts/{id}` | Busca alerta por ID |
+| `PUT` | `/alerts/{id}` | Atualiza um alerta |
+| `PATCH` | `/alerts/{id}` | Ativa ou desativa um alerta |
+| `DELETE` | `/alerts/{id}` | Remove um alerta |
 
-```bash
-cp .env.example .env
-docker compose up -d
-```
+### Exemplo de criação de alerta
 
-Isso sobe um Postgres local com os dados definidos em `.env` (usuário/senha/porta), conforme `docker-compose.yml`.
-
-### 2. Configuração da aplicação
-
-```bash
-cp src/main/resources/application.properties.example src/main/resources/application.properties
-```
-
-Edite `application.properties` e preencha:
-- Dados de conexão com o banco (já vem com os valores default do `docker-compose.yml`/`.env.example`).
-- `spring.mail.username` e `spring.mail.password` com as credenciais de uma conta Gmail que vai enviar os alertas.
-  - O Gmail exige verificação em duas etapas + uma [senha de app](https://myaccount.google.com/apppasswords) — a senha normal da conta não funciona para SMTP.
-  - Esse mesmo `spring.mail.username` é usado como remetente dos emails de alerta.
-
-### 3. Subir a aplicação
-
-```bash
-./mvnw spring-boot:run
-```
-
-A API sobe em `http://localhost:8080`.
-
-## API
-
-### Criar alerta
-
-```
+```json
 POST /alerts
-Content-Type: application/json
-
 {
-  "email": "seuemail@exemplo.com",
+  "email": "voce@email.com",
   "symbol": "BTCUSDT",
-  "priceLimit": 65000,
+  "priceLimit": 95000.00,
   "alertType": "UP"
 }
 ```
 
-Retorna o alerta criado (`active: true`).
+## Como rodar
 
-> Ainda não há endpoints para listar, editar ou desativar alertas manualmente — só criação.
+**Pré-requisitos:** Java 21, Maven, Docker
 
-## Status atual / limitações conhecidas
+```bash
+# Clone o repositório
+git clone https://github.com/Deivid021/crypto-price-alert.git
+cd crypto-price-alert
 
-- Alerta é desativado automaticamente após disparar (modo simples). Não existe ainda uma forma de reativar automaticamente se o preço oscilar de novo — o usuário precisa cadastrar um novo alerta.
-- Não há validação de entrada no cadastro (`priceLimit`/`symbol` nulos ou inválidos não são barrados).
-- `PriceAlertService.calcularVariacao` e `CryptoPriceRepository.findFirstPriceToday` existem mas não são usados no fluxo atual — são a base planejada para um futuro modo de alerta por variação percentual (%), além do modo atual por preço fixo.
+# Suba o banco e o cache
+docker-compose up -d
+
+# Configure as variáveis de ambiente (veja o .example)
+cp src/main/resources/application.properties.example src/main/resources/application.properties
+# edite o arquivo com suas credenciais SMTP e configurações do banco
+
+# Rode a aplicação
+./mvnw spring-boot:run
+```
+
+A API estará disponível em `http://localhost:8080`.
+
+## Configuração
+
+Copie o `application.properties.example` e preencha:
+
+```properties
+# Banco de dados
+spring.datasource.url=jdbc:postgresql://localhost:5432/crypto_alert
+spring.datasource.username=seu_usuario
+spring.datasource.password=sua_senha
+
+# Redis
+spring.data.redis.host=localhost
+spring.data.redis.port=6379
+
+# E-mail (Gmail)
+spring.mail.username=seu_email@gmail.com
+spring.mail.password=sua_senha_de_app
+```
+
+> As credenciais reais ficam fora do controle de versão. Nunca suba o `application.properties` com dados reais.
+
+## Roadmap
+
+- [ ] Refatorar tarefa de monitoramento seguindo responsabilidade única (SOLID)
+- [ ] Substituir polling REST por WebSocket com a Binance para cotações em tempo real
+- [ ] Adicionar notificação via Telegram
+- [ ] Desacoplar detecção de alerta do envio de notificação com mensageria (fila)
+- [ ] Autenticação para suporte multiusuário
