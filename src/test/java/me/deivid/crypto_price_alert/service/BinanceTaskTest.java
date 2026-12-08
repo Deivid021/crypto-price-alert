@@ -1,0 +1,317 @@
+package me.deivid.crypto_price_alert.service;
+
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import me.deivid.crypto_price_alert.enums.AlertType;
+import me.deivid.crypto_price_alert.model.CryptoPrice;
+import me.deivid.crypto_price_alert.model.UserAlert;
+import me.deivid.crypto_price_alert.repository.CryptoPriceRepository;
+import me.deivid.crypto_price_alert.repository.UserAlertRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.MediaType;
+import org.springframework.mail.MailSendException;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.HttpClientErrorException;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.ExpectedCount.once;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withBadRequest;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import static org.springframework.http.HttpMethod.GET;
+
+/**
+ * Testes de CARACTERIZAÇÃO do ciclo do BinanceTask.
+ *
+ * Eles registram o comportamento atual (inclusive os defeitos conhecidos, marcados com
+ * "COMPORTAMENTO ATUAL") para servir de rede de segurança na refatoração SOLID.
+ * Se um teste quebrar durante a refatoração, mudamos comportamento sem querer.
+ * Quando um defeito for corrigido de propósito, o teste correspondente muda junto.
+ */
+@ExtendWith(MockitoExtension.class)
+class BinanceTaskTest {
+
+    private static final String URL_BINANCE = "https://api.binance.com/api/v3/ticker/price?symbol=";
+    private static final String REMETENTE = "sistema@crypto.test";
+
+    @Mock private CryptoPriceRepository cryptoPriceRepository;
+    @Mock private UserAlertRepository userAlertRepository;
+    @Mock private EmailService emailService;
+    @Mock private PriceCacheService priceCacheService;
+
+    private SimpleMeterRegistry meterRegistry;
+    private BinanceTask task;
+    private MockRestServiceServer binance;
+
+    @BeforeEach
+    void setUp() {
+        meterRegistry = new SimpleMeterRegistry();
+        task = new BinanceTask(
+                cryptoPriceRepository,
+                userAlertRepository,
+                emailService,
+                new PriceAlertService(),   // regra pura: usamos a implementação real
+                priceCacheService,
+                meterRegistry
+        );
+        ReflectionTestUtils.setField(task, "emailRemetenteSistema", REMETENTE);
+        binance = MockRestServiceServer.bindTo(task.restTemplate).build();
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static UserAlert alerta(long id, String symbol, String limite, AlertType tipo, String email) {
+        UserAlert alert = new UserAlert();
+        alert.setId(id);
+        alert.setSymbol(symbol);
+        alert.setPriceLimit(new BigDecimal(limite));
+        alert.setAlertType(tipo);
+        alert.setEmail(email);
+        return alert;
+    }
+
+    private void binanceResponde(String symbol, String preco) {
+        binance.expect(once(), requestTo(URL_BINANCE + symbol))
+                .andExpect(method(GET))
+                .andRespond(withSuccess(
+                        "{\"symbol\":\"" + symbol + "\",\"price\":\"" + preco + "\"}",
+                        MediaType.APPLICATION_JSON));
+    }
+
+    private List<CryptoPrice> historicoGravado(int vezes) {
+        ArgumentCaptor<CryptoPrice> captor = ArgumentCaptor.forClass(CryptoPrice.class);
+        verify(cryptoPriceRepository, times(vezes)).save(captor.capture());
+        return captor.getAllValues();
+    }
+
+    // ------------------------------------------------------------------ casos
+
+    @Test
+    @DisplayName("sem alertas ativos: não consulta a Binance e não grava nada")
+    void semAlertasAtivos() {
+        when(userAlertRepository.findByActiveTrue()).thenReturn(List.of());
+
+        task.executeTask();
+
+        binance.verify();   // nenhuma requisição esperada, nenhuma feita
+        verifyNoInteractions(cryptoPriceRepository, emailService, priceCacheService);
+    }
+
+    @Nested
+    @DisplayName("quando o alerta dispara")
+    class QuandoDispara {
+
+        @Test
+        @DisplayName("UP com preço acima do limite: envia e-mail, desativa o alerta, grava histórico e cache")
+        void upAcimaDoLimite() {
+            UserAlert alert = alerta(1, "BTCUSDT", "90000.00", AlertType.UP, "user@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(alert));
+            binanceResponde("BTCUSDT", "95000.00000000");
+
+            task.executeTask();
+
+            binance.verify();
+            // COMPORTAMENTO ATUAL: o texto diz "preço definido de" mas mostra o preço ATUAL, não o limite
+            verify(emailService).disparaEmail(REMETENTE, "user@test.com",
+                    "Seu alerta para a moeda BTCUSDT bateu o preço definido de 95000.00000000");
+            assertThat(alert.isActive()).isFalse();
+            verify(userAlertRepository).save(alert);
+
+            CryptoPrice historico = historicoGravado(1).get(0);
+            assertThat(historico.getSymbol()).isEqualTo("BTCUSDT");
+            assertThat(historico.getPrice()).isEqualByComparingTo("95000");
+            verify(priceCacheService).savePrice(any(), any());
+        }
+
+        @Test
+        @DisplayName("DOWN com preço abaixo do limite: dispara")
+        void downAbaixoDoLimite() {
+            UserAlert alert = alerta(1, "ETHUSDT", "3000.00", AlertType.DOWN, "user@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(alert));
+            binanceResponde("ETHUSDT", "2500.00000000");
+
+            task.executeTask();
+
+            verify(emailService).disparaEmail(anyString(), anyString(), anyString());
+            assertThat(alert.isActive()).isFalse();
+        }
+
+        @Test
+        @DisplayName("preço exatamente igual ao limite: dispara tanto UP quanto DOWN")
+        void precoIgualAoLimite() {
+            UserAlert up = alerta(1, "BTCUSDT", "95000.00", AlertType.UP, "up@test.com");
+            UserAlert down = alerta(2, "BTCUSDT", "95000.00", AlertType.DOWN, "down@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(up, down));
+            binanceResponde("BTCUSDT", "95000.00000000");
+
+            task.executeTask();
+
+            verify(emailService).disparaEmail(anyString(), eq("up@test.com"), anyString());
+            verify(emailService).disparaEmail(anyString(), eq("down@test.com"), anyString());
+            assertThat(up.isActive()).isFalse();
+            assertThat(down.isActive()).isFalse();
+        }
+    }
+
+    @Nested
+    @DisplayName("quando o alerta não dispara")
+    class QuandoNaoDispara {
+
+        @Test
+        @DisplayName("UP com preço abaixo do limite: não envia e-mail, mas grava histórico e cache")
+        void upAbaixoDoLimite() {
+            UserAlert alert = alerta(1, "BTCUSDT", "100000.00", AlertType.UP, "user@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(alert));
+            binanceResponde("BTCUSDT", "95000.00000000");
+
+            task.executeTask();
+
+            verifyNoInteractions(emailService);
+            assertThat(alert.isActive()).isTrue();
+            verify(userAlertRepository, never()).save(any());
+            historicoGravado(1);
+            verify(priceCacheService).savePrice(eq("BTCUSDT"), any());
+        }
+
+        @Test
+        @DisplayName("DOWN com preço acima do limite: não dispara")
+        void downAcimaDoLimite() {
+            UserAlert alert = alerta(1, "ETHUSDT", "2000.00", AlertType.DOWN, "user@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(alert));
+            binanceResponde("ETHUSDT", "2500.00000000");
+
+            task.executeTask();
+
+            verifyNoInteractions(emailService);
+            assertThat(alert.isActive()).isTrue();
+        }
+    }
+
+    @Nested
+    @DisplayName("vários alertas e símbolos")
+    class VariosAlertas {
+
+        @Test
+        @DisplayName("vários alertas do mesmo símbolo: UMA requisição, cada alerta avaliado separadamente")
+        void mesmoSimbolo() {
+            UserAlert dispara = alerta(1, "BTCUSDT", "90000.00", AlertType.UP, "a@test.com");
+            UserAlert naoDispara = alerta(2, "BTCUSDT", "99000.00", AlertType.UP, "b@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(dispara, naoDispara));
+            binanceResponde("BTCUSDT", "95000.00000000");
+
+            task.executeTask();
+
+            binance.verify();   // once(): uma requisição só, mesmo com dois alertas
+            verify(emailService, times(1)).disparaEmail(anyString(), anyString(), anyString());
+            assertThat(dispara.isActive()).isFalse();
+            assertThat(naoDispara.isActive()).isTrue();
+            historicoGravado(1);
+        }
+
+        @Test
+        @DisplayName("símbolos diferentes: uma requisição e um registro de histórico por símbolo, na ordem dos alertas")
+        void simbolosDiferentes() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com"),
+                    alerta(2, "ETHUSDT", "999999.00", AlertType.UP, "b@test.com")));
+            binanceResponde("BTCUSDT", "95000.00000000");
+            binanceResponde("ETHUSDT", "2500.00000000");
+
+            task.executeTask();
+
+            binance.verify();
+            assertThat(historicoGravado(2))
+                    .extracting(CryptoPrice::getSymbol)
+                    .containsExactly("BTCUSDT", "ETHUSDT");
+            verify(priceCacheService, times(2)).savePrice(anyString(), any());
+        }
+    }
+
+    @Nested
+    @DisplayName("falhas (COMPORTAMENTO ATUAL, defeitos conhecidos)")
+    class Falhas {
+
+        @Test
+        @DisplayName("COMPORTAMENTO ATUAL: erro da Binance em um símbolo interrompe o ciclo e os seguintes não são processados")
+        void erroNaBinanceInterrompeCiclo() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "XXXUSDT", "1.00", AlertType.UP, "a@test.com"),
+                    alerta(2, "BTCUSDT", "1.00", AlertType.UP, "b@test.com")));
+            binance.expect(once(), requestTo(URL_BINANCE + "XXXUSDT")).andRespond(withBadRequest());
+            // nenhuma expectativa para BTCUSDT: se ele fosse consultado, o MockRestServiceServer falharia
+
+            assertThatThrownBy(() -> task.executeTask()).isInstanceOf(HttpClientErrorException.class);
+
+            binance.verify();
+            verifyNoInteractions(emailService, cryptoPriceRepository, priceCacheService);
+        }
+
+        @Test
+        @DisplayName("COMPORTAMENTO ATUAL: falha no envio de e-mail interrompe o ciclo, o alerta continua ativo e nada é gravado")
+        void falhaNoEmail() {
+            UserAlert alert = alerta(1, "BTCUSDT", "90000.00", AlertType.UP, "user@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(alert));
+            binanceResponde("BTCUSDT", "95000.00000000");
+            doThrow(new MailSendException("SMTP fora do ar"))
+                    .when(emailService).disparaEmail(anyString(), anyString(), anyString());
+
+            assertThatThrownBy(() -> task.executeTask()).isInstanceOf(MailSendException.class);
+
+            assertThat(alert.isActive()).isTrue();   // vai tentar (e mandar e-mail) de novo no próximo ciclo
+            verify(userAlertRepository, never()).save(any());
+            verifyNoInteractions(cryptoPriceRepository, priceCacheService);
+        }
+    }
+
+    @Nested
+    @DisplayName("métricas")
+    class Metricas {
+
+        @Test
+        @DisplayName("registra um ciclo e uma requisição por símbolo")
+        void registraTimers() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com")));
+            binanceResponde("BTCUSDT", "95000.00000000");
+
+            task.executeTask();
+
+            assertThat(meterRegistry.get("crypto.cycle.duration").timer().count()).isEqualTo(1);
+            assertThat(meterRegistry.get("crypto.binance.fetch").tag("symbol", "BTCUSDT").timer().count())
+                    .isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("o ciclo é registrado mesmo quando termina com exceção")
+        void registraCicloComErro() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "XXXUSDT", "1.00", AlertType.UP, "a@test.com")));
+            binance.expect(once(), requestTo(URL_BINANCE + "XXXUSDT")).andRespond(withBadRequest());
+
+            assertThatThrownBy(() -> task.executeTask()).isInstanceOf(HttpClientErrorException.class);
+
+            assertThat(meterRegistry.get("crypto.cycle.duration").timer().count()).isEqualTo(1);
+        }
+    }
+}
