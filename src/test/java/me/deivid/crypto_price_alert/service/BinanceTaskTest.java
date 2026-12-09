@@ -16,9 +16,10 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
 import org.springframework.mail.MailSendException;
-import org.springframework.test.util.ReflectionTestUtils;
+import me.deivid.crypto_price_alert.client.BinancePriceClient;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.RestTemplate;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -66,17 +67,23 @@ class BinanceTaskTest {
 
     @BeforeEach
     void setUp() {
+        // Montamos o ciclo com as classes REAIS da refatoração e mockamos só as bordas
+        // (banco, e-mail, cache, HTTP). Assim estes testes continuam verificando o
+        // comportamento do ciclo inteiro, não a estrutura interna.
         meterRegistry = new SimpleMeterRegistry();
+        RestTemplate restTemplate = new RestTemplate();
+        binance = MockRestServiceServer.bindTo(restTemplate).build();
+
         task = new BinanceTask(
-                cryptoPriceRepository,
                 userAlertRepository,
-                emailService,
-                new PriceAlertService(),   // regra pura: usamos a implementação real
-                priceCacheService,
+                new BinancePriceClient(restTemplate, meterRegistry),
+                new AlertTriggerService(
+                        new PriceAlertService(),   // regra pura: usamos a implementação real
+                        new AlertNotificationService(emailService, REMETENTE),
+                        userAlertRepository),
+                new PriceHistoryService(cryptoPriceRepository, priceCacheService),
                 meterRegistry
         );
-        ReflectionTestUtils.setField(task, "emailRemetenteSistema", REMETENTE);
-        binance = MockRestServiceServer.bindTo(task.restTemplate).build();
     }
 
     // ---------------------------------------------------------------- helpers
