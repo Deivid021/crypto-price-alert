@@ -36,5 +36,5 @@ build/
 src/main/resources/application.properties
 .env
 
-# Configurações locais do Claude Code
+# Configurações locais
 .claude/
