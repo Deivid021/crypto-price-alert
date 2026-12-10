@@ -20,6 +20,7 @@ import me.deivid.crypto_price_alert.RelogioControlado;
 import me.deivid.crypto_price_alert.client.BinancePriceClient;
 import me.deivid.crypto_price_alert.client.BinancePriceStream;
 import me.deivid.crypto_price_alert.client.LatestPriceStore;
+import me.deivid.crypto_price_alert.coordination.LeaderLease;
 import me.deivid.crypto_price_alert.dto.PriceQuote;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
@@ -27,6 +28,8 @@ import org.springframework.web.client.RestTemplate;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -80,6 +83,7 @@ class BinanceTaskTest {
     private static final Duration INTERVALO_HISTORICO = Duration.ofSeconds(10);
 
     private SimpleMeterRegistry meterRegistry;
+    private LiderancaFalsa lideranca;
     private RelogioControlado relogio;
     private LatestPriceStore latestPrices;
     private BinanceTask task;
@@ -91,6 +95,7 @@ class BinanceTaskTest {
         // (banco, e-mail, cache, HTTP). Assim estes testes continuam verificando o
         // comportamento do ciclo inteiro, não a estrutura interna.
         meterRegistry = new SimpleMeterRegistry();
+        lideranca = new LiderancaFalsa();   // por padrão esta instância é a líder
         relogio = new RelogioControlado();
         latestPrices = new LatestPriceStore(relogio);
         RestTemplate restTemplate = new RestTemplate();
@@ -110,8 +115,25 @@ class BinanceTaskTest {
                         new AlertNotificationService(emailService, REMETENTE),
                         userAlertRepository),
                 new PriceHistoryService(cryptoPriceRepository, priceCacheService, INTERVALO_HISTORICO, relogio),
+                lideranca,
                 meterRegistry
         );
+    }
+
+    /** Liderança controlada pelo teste: responde "sim" até mandarmos responder outra coisa. */
+    static class LiderancaFalsa implements LeaderLease {
+        boolean lider = true;
+        final Deque<Boolean> proximasRespostas = new ArrayDeque<>();   // têm prioridade sobre "lider"
+
+        @Override
+        public boolean tentarLiderar() {
+            return proximasRespostas.isEmpty() ? lider : proximasRespostas.poll();
+        }
+
+        @Override
+        public void liberar() {
+            lider = false;
+        }
     }
 
     // ---------------------------------------------------------------- helpers
@@ -518,6 +540,63 @@ class BinanceTaskTest {
 
             historicoGravado(2);   // t = 0s e t = 10s
             verify(priceCacheService, times(11)).savePrice(eq("BTCUSDT"), any());
+        }
+    }
+
+    @Nested
+    @DisplayName("várias instâncias (liderança)")
+    class Lideranca {
+
+        @Test
+        @DisplayName("instância que não é líder: pula o ciclo inteiro (nem lê os alertas)")
+        void naoLiderPulaCiclo() {
+            lideranca.lider = false;
+
+            task.executeTask();
+
+            verifyNoInteractions(userAlertRepository, emailService, cryptoPriceRepository, priceCacheService, priceStream);
+            assertThat(meterRegistry.get("crypto.cycle.duration").timer().count()).isZero();
+        }
+
+        @Test
+        @DisplayName("deixou de ser líder: fecha o WebSocket (só a líder coleta preços)")
+        void perdeuLiderancaPausaColeta() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of());
+            task.executeTask();   // líder
+            lideranca.lider = false;
+
+            task.executeTask();   // não é mais
+
+            verify(priceStream).pausar();
+        }
+
+        @Test
+        @DisplayName("nunca foi líder: não precisa fechar nada")
+        void nuncaFoiLiderNaoPausa() {
+            lideranca.lider = false;
+
+            task.executeTask();
+            task.executeTask();
+
+            verify(priceStream, never()).pausar();
+        }
+
+        @Test
+        @DisplayName("perdeu a liderança no meio do ciclo: para antes do próximo símbolo, sem mandar e-mail por ele")
+        void perdeuNoMeioDoCiclo() {
+            UserAlert btc = alerta(1, "BTCUSDT", "90000.00", AlertType.UP, "a@test.com");
+            UserAlert eth = alerta(2, "ETHUSDT", "2000.00", AlertType.UP, "b@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(btc, eth));
+            webSocketEntrega("BTCUSDT", "95000");
+            webSocketEntrega("ETHUSDT", "2500");
+            // início do ciclo: líder; antes do BTC: líder; antes do ETH: outra instância assumiu
+            lideranca.proximasRespostas.addAll(List.of(true, true, false));
+
+            task.executeTask();
+
+            verify(emailService).disparaEmail(anyString(), eq("a@test.com"), anyString());
+            verify(emailService, never()).disparaEmail(anyString(), eq("b@test.com"), anyString());
+            assertThat(eth.isActive()).isTrue();   // a nova líder vai processar
         }
     }
 }

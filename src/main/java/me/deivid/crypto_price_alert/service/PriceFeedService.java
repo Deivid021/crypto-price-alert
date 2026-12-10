@@ -110,6 +110,12 @@ public class PriceFeedService {
         return cotacoes;
     }
 
+    /** Para de coletar: fecha o WebSocket e descarta os preços em memória (instância deixou de ser líder). */
+    public void pausar() {
+        priceStream.pausar();
+        ultimoEventoUsado.clear();
+    }
+
     // Mede do evento na Binance (campo "E") até agora: inclui rede, espera pelo ciclo e tudo no meio.
     // Só conta na primeira vez que o preço é usado; nos ciclos seguintes ele é o mesmo preço, sem mudança.
     // Depende do relógio da máquina estar sincronizado (NTP).

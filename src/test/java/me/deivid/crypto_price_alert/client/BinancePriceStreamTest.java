@@ -288,6 +288,34 @@ class BinancePriceStreamTest {
         }
 
         @Test
+        @DisplayName("pausar (deixou de ser líder): fecha, descarta os preços e não reconecta sozinho")
+        void pausarFechaSemReconectar() throws Exception {
+            stream.acompanhar(List.of("BTCUSDT"));
+            Tentativa conexao = proximaTentativa();
+            conexao.listener().onText(conexao.ws(), miniTicker("BTCUSDT", "95000"), true);
+
+            stream.pausar();
+            conexao.listener().onClose(conexao.ws(), 1000, "");   // a Binance confirma o fechamento
+
+            assertThat(conexao.ws().fechado).isTrue();
+            assertThat(store.recente("BTCUSDT", Duration.ofMinutes(5))).isEmpty();
+            assertThat(tentativas.poll(200, TimeUnit.MILLISECONDS)).isNull();
+            assertThat(meterRegistry.get("crypto.binance.ws.connected").gauge().value()).isZero();
+        }
+
+        @Test
+        @DisplayName("depois de pausar, voltar a acompanhar (virou líder de novo) conecta outra vez")
+        void voltaDepoisDePausar() throws Exception {
+            stream.acompanhar(List.of("BTCUSDT"));
+            proximaTentativa();
+            stream.pausar();
+
+            stream.acompanhar(List.of("ETHUSDT"));
+
+            assertThat(params(primeiroEnvio(proximaTentativa().ws()))).containsExactly("ethusdt@miniTicker");
+        }
+
+        @Test
         @DisplayName("encerrar: fecha a conexão e não reconecta mais")
         void encerrarNaoReconecta() throws Exception {
             stream.acompanhar(List.of("BTCUSDT"));

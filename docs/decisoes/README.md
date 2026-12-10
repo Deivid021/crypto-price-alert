@@ -254,3 +254,100 @@ Resultado: de 21% para 1,5% das cotações no REST.
   ganho seria pequeno perto do ~1 s que o preço já leva para chegar.
 - *Como mediu a latência?* A Binance manda o horário do evento em cada mensagem. A diferença até o
   ciclo usar o preço é registrada num `Timer` do Micrometer, só na primeira vez que cada preço é usado.
+
+---
+
+## Etapa 5 — Várias instâncias sem e-mail duplicado
+
+**O problema:** escalar horizontalmente significa rodar várias cópias da aplicação atrás de um
+balanceador. Cada cópia tem seu próprio agendador e lê os mesmos alertas do mesmo banco: todas
+veriam o preço bater e todas mandariam o e-mail. Não tem relação com as virtual threads da etapa 3,
+que trabalham *dentro* de uma instância (e lá o processamento já era sequencial).
+
+**O que:** eleição de líder com **lease no Redis**. Só a instância líder processa os alertas e mantém
+o WebSocket aberto; as outras pulam o ciclo e ficam de reserva. A API REST atende em todas, porque não
+tem estado.
+
+```
+Instância A ── SET lider "A" NX PX 15000 ──►  Redis  ◄── mesma tentativa ── Instância B
+   (conseguiu: é a líder, renova a cada 1 s)            (chave tem outro dono: pula o ciclo)
+```
+
+- A chave `crypto-price-alert:leader` guarda o id da líder e **expira sozinha** em 15 s.
+- A líder renova o prazo a cada ciclo (1 s). Se ela morrer, para de renovar, a chave expira e outra
+  instância assume.
+- Ao desligar normalmente, a líder apaga a chave e outra assume no ciclo seguinte.
+
+**Resultado** (`scripts/teste-multi-instancia.sh`, relatório `docs/benchmark/multi-instancia-20261210-2047.md`):
+duas instâncias reais, mesmo Postgres e Redis, e-mails capturados pelo Mailpit (SMTP falso).
+
+| Cenário | E-mails esperados | Recebidos | Troca de líder |
+|---|---|---|---|
+| Duas instâncias no ar, alertas criados pelas duas | 6 | 6, nenhum duplicado | — |
+| Líder morta com `kill -9` (queda brusca) | +3 | 9, nenhum duplicado | ~15 s (prazo do lease) |
+| Líder desligada normalmente | +3 | 12, nenhum duplicado | ~1,9 s |
+
+**Decisões**
+- *Lease (liderança com prazo) em vez de lock por ciclo.* Com ciclo de 1 s, um lock por ciclo faria as
+  instâncias disputarem o Redis toda hora e a liderança trocaria de mão sem motivo. Com lease, uma
+  instância fica líder de forma estável, e só a líder precisa manter o WebSocket.
+- *Scripts Lua para "ler o dono e decidir".* "Se o dono for eu, renova" são dois comandos; entre eles
+  o lease poderia expirar e outra instância assumir, e eu renovaria o lease DELA. O Redis roda um
+  script Lua inteiro sem intercalar outros clientes: ler + decidir + gravar fica atômico. O mesmo
+  vale para liberar: só apaga se o dono ainda for eu.
+- *Id da instância = host + pid + sufixo aleatório.* Único mesmo com várias cópias na mesma máquina,
+  e legível nos logs.
+- *Conferir a liderança antes de cada símbolo, não só no início do ciclo.* Processar tem efeito
+  colateral (e-mail). Se um ciclo demorar mais que o prazo (REST ou SMTP lentos), outra instância
+  pode ter assumido no meio; aí a antiga para antes do próximo símbolo.
+- *Redis fora do ar = ninguém é líder.* Sem coordenação não dá para garantir exclusividade.
+  Escolha consciente: **prefiro atrasar alertas a mandar e-mail duplicado**.
+- *Quem perde a liderança fecha o WebSocket* e descarta os preços em memória. Só a líder coleta.
+- *Implementação própria (~60 linhas) em vez de biblioteca.* Em produção eu usaria o ShedLock (com
+  Redis ou JDBC), que já trata esses casos. Aqui o objetivo era entender e conseguir explicar cada
+  linha.
+- *Mailpit no docker compose* (perfil `mail`, opcional): SMTP falso para testar sem mandar e-mail real.
+
+**O bug que o teste real pegou**
+
+Na primeira execução, o desligamento normal demorou 15 s para trocar de líder, igual a uma queda
+brusca. O log mostrou: "LettuceConnectionFactory has been STOPPED". No desligamento, o Spring **para
+os componentes com ciclo de vida primeiro** (entre eles a conexão com o Redis) e **só depois chama os
+`@PreDestroy`**. O `liberar()` rodava com o Redis já desconectado. Correção: liberar no
+`ContextClosedEvent`, o primeiro passo do desligamento, e marcar "encerrando" para que um último ciclo
+do agendador não pegue a liderança de volta (os dois métodos são `synchronized`). Os testes unitários
+não pegariam isso: só aparece com o Spring de verdade desligando.
+
+**Testes**
+- `RedisLeaderLeaseTest`, contra o **Redis real** (expiração e atomicidade são do Redis; um mock não
+  reproduziria): só uma líder, renovação, outra assume quando expira, liberar passa a vez, liberar
+  nunca apaga o lease de outra, desligando não retoma, Redis fora do ar não lidera.
+- `BinanceTaskTest`: não líder pula o ciclo inteiro; quem perde a liderança fecha o WebSocket; perder a
+  liderança no meio do ciclo para antes do próximo símbolo.
+- `BinancePriceStreamTest`: pausar fecha e não reconecta; voltar a acompanhar conecta de novo.
+- Validado com mutações: gravar sem checar o dono, liberar sem checar o dono, tirar a checagem no meio
+  do ciclo ou não fechar o WebSocket faz algum teste falhar.
+
+**Limites conhecidos**
+- *Pausa longa da líder.* Se a líder travar mais de 15 s (pausa de GC enorme, máquina congelada) no
+  meio do envio de um e-mail, outra assume enquanto a antiga ainda acha que é líder: um e-mail pode
+  duplicar nesse caso extremo. A solução completa é tornar o disparo idempotente: marcar o alerta como
+  notificado de forma atômica (`UPDATE ... SET active = false WHERE id = ? AND active = true`, ou
+  `SETNX` no Redis) antes de mandar.
+- *Queda brusca = até 15 s sem processar.* Prazo menor troca mais rápido, mas aumenta o risco acima.
+- *Só uma instância processa.* A escala horizontal aqui é de disponibilidade e da API, não de
+  processamento. Para dividir o processamento entre instâncias seria preciso particionar os símbolos
+  (cada instância cuida de uma parte), o que só compensa com muito mais volume.
+
+**Perguntas prováveis**
+- *Como você evita e-mail duplicado com várias instâncias?* Eleição de líder com lease no Redis: a
+  chave guarda o id da líder e expira em 15 s; a líder renova a cada ciclo; só ela processa. Testado
+  com duas instâncias reais: nenhum e-mail duplicado.
+- *E se a líder morrer?* Ela para de renovar, o lease expira em até 15 s e outra assume sozinha.
+  Desligando normalmente, ela libera na hora e a troca leva ~2 s.
+- *Por que Lua?* Para "ler o dono e renovar/apagar só se for meu" ser atômico. Em dois comandos
+  separados, eu poderia renovar ou apagar o lease de outra instância.
+- *Isso é 100% garantido?* Não: lease com prazo tem o caso da pausa longa. O complemento é o disparo
+  idempotente (marcar o alerta como notificado atomicamente antes de mandar). Saber o limite é parte
+  da resposta.
+- *Por que não ShedLock?* Em produção usaria. Aqui fiz na mão para entender o mecanismo.

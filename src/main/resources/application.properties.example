@@ -31,3 +31,5 @@ spring.data.redis.port=6379
 #crypto.binance.websocket.max-age=5m
 # Um registro de histórico no Postgres por símbolo a cada
 #crypto.history.interval=10s
+# Liderança entre instâncias (Redis): se a líder cair sem avisar, outra assume em até este prazo
+#crypto.leader.lease=15s

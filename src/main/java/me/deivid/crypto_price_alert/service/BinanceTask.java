@@ -3,6 +3,7 @@ package me.deivid.crypto_price_alert.service;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import me.deivid.crypto_price_alert.coordination.LeaderLease;
 import me.deivid.crypto_price_alert.dto.PriceQuote;
 import me.deivid.crypto_price_alert.model.UserAlert;
 import me.deivid.crypto_price_alert.repository.UserAlertRepository;
@@ -25,6 +26,10 @@ import java.util.concurrent.CompletionException;
  * - coleta: o WebSocket recebe preços continuamente, fora do ciclo (BinancePriceStream);
  * - processamento: este ciclo, a cada 1s, avalia os alertas com o último preço recebido;
  * - distribuição: o e-mail de quem teve o alerta disparado (AlertTriggerService).
+ *
+ * Várias instâncias: todas rodam este agendamento, mas só a LÍDER (LeaderLease) processa.
+ * As outras pulam o ciclo e ficam de reserva, sem WebSocket aberto. A API REST continua
+ * atendendo em todas: ela não tem estado e pode escalar à vontade.
  */
 @Component
 public class BinanceTask {
@@ -40,20 +45,24 @@ public class BinanceTask {
     private final PriceFeedService priceFeed;
     private final AlertTriggerService alertTriggerService;
     private final PriceHistoryService priceHistoryService;
+    private final LeaderLease leaderLease;
     private final MeterRegistry meterRegistry;
     private final Timer cycleTimer;
+    private boolean eraLider;   // só a thread do agendador usa
 
     public BinanceTask(
             UserAlertRepository userAlertRepository,
             PriceFeedService priceFeed,
             AlertTriggerService alertTriggerService,
             PriceHistoryService priceHistoryService,
+            LeaderLease leaderLease,
             MeterRegistry meterRegistry
     ) {
         this.userAlertRepository = userAlertRepository;
         this.priceFeed = priceFeed;
         this.alertTriggerService = alertTriggerService;
         this.priceHistoryService = priceHistoryService;
+        this.leaderLease = leaderLease;
         this.meterRegistry = meterRegistry;
         this.cycleTimer = Timer.builder("crypto.cycle.duration")
                 .description("Tempo total de um ciclo: buscar alertas, obter as cotações e processar todas elas")
@@ -67,7 +76,20 @@ public class BinanceTask {
     // Com os preços chegando pelo WebSocket, o ciclo não usa rede e pode rodar a cada 1s.
     @Scheduled(fixedRateString = "${crypto.cycle.interval-ms:1000}")
     public void executeTask() {
+        if (!assumirOuManterLideranca()) {
+            return;   // outra instância é a líder: ela processa
+        }
         cycleTimer.record(this::processarCotacoes);
+    }
+
+    private boolean assumirOuManterLideranca() {
+        boolean lider = leaderLease.tentarLiderar();
+        if (eraLider && !lider) {
+            // Quem não é líder não coleta: fecha o WebSocket e descarta os preços em memória.
+            priceFeed.pausar();
+        }
+        eraLider = lider;
+        return lider;
     }
 
     private void processarCotacoes() {
@@ -88,6 +110,13 @@ public class BinanceTask {
         // 2. Processa os resultados na ordem original, um de cada vez (a parte rápida).
         //    join() espera só o que ainda não terminou; os outros já estão prontos.
         for (Map.Entry<String, CompletableFuture<PriceQuote>> cotacao : cotacoes.entrySet()) {
+            // Confere (e renova) a liderança antes de cada símbolo, porque processar tem efeito
+            // colateral (e-mail). Se o ciclo demorar mais que o prazo do lease (REST lento, SMTP lento),
+            // outra instância pode ter assumido: aí paramos aqui e o resto fica com ela.
+            if (!leaderLease.tentarLiderar()) {
+                logger.warn("Liderança perdida no meio do ciclo; {} e os seguintes ficam para a nova líder", cotacao.getKey());
+                return;
+            }
             PriceQuote quote;
             try {
                 quote = cotacao.getValue().join();

@@ -154,6 +154,22 @@ public class BinancePriceStream {
         }
     }
 
+    /**
+     * Para de acompanhar tudo e fecha a conexão, mas pode voltar: o próximo acompanhar() com
+     * símbolos conecta de novo. Usado quando a instância deixa de ser líder.
+     */
+    public synchronized void pausar() {
+        desejados.clear();
+        inscritos.clear();
+        store.limpar();
+        WebSocket atual = webSocket;
+        webSocket = null;   // o onClose que vier depois é de uma conexão antiga: ignorado
+        if (atual != null) {
+            logger.info("Fechando o WebSocket da Binance: esta instância não precisa mais coletar preços");
+            atual.sendClose(WebSocket.NORMAL_CLOSURE, "instância deixou de ser líder");
+        }
+    }
+
     @PreDestroy
     public synchronized void encerrar() {
         encerrado = true;
@@ -185,8 +201,8 @@ public class BinancePriceStream {
             agendarReconexao();
             return;
         }
-        if (encerrado) {
-            ws.sendClose(WebSocket.NORMAL_CLOSURE, "aplicação encerrando");
+        if (encerrado || desejados.isEmpty()) {   // encerrou ou pausou enquanto conectava
+            ws.sendClose(WebSocket.NORMAL_CLOSURE, encerrado ? "aplicação encerrando" : "nada para acompanhar");
             return;
         }
         if (ws.isInputClosed() || ws.isOutputClosed()) {   // caiu entre abrir e chegarmos aqui
