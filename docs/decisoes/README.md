@@ -96,3 +96,61 @@ por isso continuam testando o comportamento do ciclo, não a estrutura interna.
 - *Por que o comportamento ruim (e-mail com texto errado, ciclo que para no erro) foi mantido?*
   Porque refatoração não muda comportamento. As correções vêm em commits próprios, com o teste
   correspondente mudando junto — fica explícito no histórico o que mudou e por quê.
+
+---
+
+## Etapa 3 — Concorrência
+
+**O que:** as consultas à Binance passaram a ser disparadas todas ao mesmo tempo, em virtual
+threads (Java 21). Os resultados são processados depois, um de cada vez, na ordem original.
+
+**Resultado** (mesma máquina, rede e carga do baseline: 10 símbolos × 5 alertas, 5 min):
+
+| | Baseline (sequencial) | Concorrência | Diferença |
+|---|---|---|---|
+| Duração média do ciclo | 3.652 ms | 587 ms | **−83,9%** |
+| p95 do ciclo | 5.096 ms | 1.204 ms | −76,4% |
+| Média por requisição à Binance | 355 ms | 366 ms | ~igual |
+| Sobreposição das requisições | 0,97× | 6,24× | |
+
+A média por requisição ficou praticamente igual: a rede não ficou mais rápida, as requisições
+só pararam de esperar umas pelas outras. Isso mostra que a comparação é justa.
+Relatórios: `docs/benchmark/baseline-20261207-2150.md` e `docs/benchmark/concorrencia-20261209-2015.md`.
+
+**Decisões**
+- *Paralelizar só a busca, não o processamento.* 97% do ciclo era rede; avaliar alertas, mandar
+  e-mail e gravar continua sequencial e na ordem original. Mais simples, previsível e sem
+  disputa entre threads pelos mesmos alertas.
+- *Virtual threads em vez de pool de threads.* Cada consulta passa quase todo o tempo esperando
+  a rede (I/O). Virtual threads são baratas para isso: uma por requisição, sem dimensionar pool.
+- *`CompletableFuture.supplyAsync` + `join()` na ordem original.* Todas começam juntas; o `join`
+  só espera o que ainda não terminou.
+- *Correção do defeito 1 (mudança de comportamento proposital).* Com consultas em paralelo,
+  um símbolo com erro não derruba mais o ciclo: é logado, contado em
+  `crypto.binance.fetch.errors` e os outros seguem. O teste antigo ("erro interrompe o ciclo")
+  foi substituído por "erro em um símbolo é isolado".
+- *Timeouts no `RestTemplate`* (2 s para conectar, 5 s para ler). Antes não havia nenhum:
+  uma requisição travada seguraria o ciclo para sempre.
+
+**Como o teste prova o paralelismo:** um cliente falso em que cada consulta só termina quando
+as duas já começaram (`CountDownLatch`). Em sequência, a primeira esperaria a segunda, que nunca
+começaria. Validado: com o código propositalmente sequencial, o teste falha.
+
+**Limites conhecidos**
+- Paralelismo sem teto: com centenas de símbolos, seriam centenas de requisições simultâneas,
+  arriscando o limite de requisições da Binance. Solução se precisar: limitar com `Semaphore`.
+- A Binance tem um endpoint que devolve vários símbolos numa requisição só
+  (`/ticker/price?symbols=[...]`). Para REST seria até mais simples. Não foi usado porque o
+  próximo passo é trocar o REST por WebSocket, que resolve a coleta de outro jeito.
+- Falha no envio de e-mail (defeito 2) continua interrompendo o ciclo. Fica para outra etapa.
+
+**Perguntas prováveis**
+- *O que mudou e quanto ganhou?* Consultas em paralelo; o ciclo caiu de 3,65 s para 0,59 s
+  em média (−83,9%), medido antes e depois com a mesma carga.
+- *Por que não paralelizou tudo?* Porque o gargalo era só a rede; paralelizar a escrita traria
+  risco de concorrência sem ganho relevante.
+- *O que são virtual threads?* Threads leves gerenciadas pela JVM; quando uma bloqueia em I/O,
+  a JVM libera a thread do sistema operacional para outra. Ideais para muitas tarefas que
+  passam o tempo esperando.
+- *E se a Binance cair para um símbolo?* Ele é ignorado naquele ciclo, logado e contado;
+  os outros são processados normalmente.

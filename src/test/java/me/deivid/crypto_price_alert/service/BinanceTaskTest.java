@@ -17,12 +17,14 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
 import org.springframework.mail.MailSendException;
 import me.deivid.crypto_price_alert.client.BinancePriceClient;
+import me.deivid.crypto_price_alert.dto.PriceQuote;
 import org.springframework.test.web.client.MockRestServiceServer;
-import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -49,6 +51,9 @@ import static org.springframework.http.HttpMethod.GET;
  * "COMPORTAMENTO ATUAL") para servir de rede de segurança na refatoração SOLID.
  * Se um teste quebrar durante a refatoração, mudamos comportamento sem querer.
  * Quando um defeito for corrigido de propósito, o teste correspondente muda junto.
+ *
+ * Defeitos já corrigidos:
+ * - Etapa 3 (concorrência): erro da Binance em um símbolo não derruba mais o ciclo.
  */
 @ExtendWith(MockitoExtension.class)
 class BinanceTaskTest {
@@ -72,7 +77,9 @@ class BinanceTaskTest {
         // comportamento do ciclo inteiro, não a estrutura interna.
         meterRegistry = new SimpleMeterRegistry();
         RestTemplate restTemplate = new RestTemplate();
-        binance = MockRestServiceServer.bindTo(restTemplate).build();
+        // As consultas agora rodam em paralelo: a ordem em que as requisições chegam
+        // ao servidor falso não é garantida, então não exigimos ordem.
+        binance = MockRestServiceServer.bindTo(restTemplate).ignoreExpectOrder(true).build();
 
         task = new BinanceTask(
                 userAlertRepository,
@@ -256,22 +263,29 @@ class BinanceTaskTest {
     }
 
     @Nested
-    @DisplayName("falhas (COMPORTAMENTO ATUAL, defeitos conhecidos)")
+    @DisplayName("falhas")
     class Falhas {
 
         @Test
-        @DisplayName("COMPORTAMENTO ATUAL: erro da Binance em um símbolo interrompe o ciclo e os seguintes não são processados")
-        void erroNaBinanceInterrompeCiclo() {
-            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
-                    alerta(1, "XXXUSDT", "1.00", AlertType.UP, "a@test.com"),
-                    alerta(2, "BTCUSDT", "1.00", AlertType.UP, "b@test.com")));
+        @DisplayName("erro da Binance em um símbolo: ele é ignorado neste ciclo e os outros seguem normalmente")
+        void erroNaBinanceIsolado() {
+            UserAlert invalido = alerta(1, "XXXUSDT", "1.00", AlertType.UP, "a@test.com");
+            UserAlert valido = alerta(2, "BTCUSDT", "90000.00", AlertType.UP, "b@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(invalido, valido));
             binance.expect(once(), requestTo(URL_BINANCE + "XXXUSDT")).andRespond(withBadRequest());
-            // nenhuma expectativa para BTCUSDT: se ele fosse consultado, o MockRestServiceServer falharia
+            binanceResponde("BTCUSDT", "95000.00000000");
 
-            assertThatThrownBy(() -> task.executeTask()).isInstanceOf(HttpClientErrorException.class);
+            task.executeTask();   // não lança mais exceção
 
             binance.verify();
-            verifyNoInteractions(emailService, cryptoPriceRepository, priceCacheService);
+            // o símbolo válido foi processado por completo: disparou, desativou e gravou
+            verify(emailService).disparaEmail(anyString(), eq("b@test.com"), anyString());
+            assertThat(valido.isActive()).isFalse();
+            assertThat(historicoGravado(1)).extracting(CryptoPrice::getSymbol).containsExactly("BTCUSDT");
+            // o inválido não foi tocado
+            assertThat(invalido.isActive()).isTrue();
+            assertThat(meterRegistry.get("crypto.binance.fetch.errors").tag("symbol", "XXXUSDT").counter().count())
+                    .isEqualTo(1);
         }
 
         @Test
@@ -313,12 +327,60 @@ class BinanceTaskTest {
         @DisplayName("o ciclo é registrado mesmo quando termina com exceção")
         void registraCicloComErro() {
             when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
-                    alerta(1, "XXXUSDT", "1.00", AlertType.UP, "a@test.com")));
-            binance.expect(once(), requestTo(URL_BINANCE + "XXXUSDT")).andRespond(withBadRequest());
+                    alerta(1, "BTCUSDT", "90000.00", AlertType.UP, "a@test.com")));
+            binanceResponde("BTCUSDT", "95000.00000000");
+            doThrow(new MailSendException("SMTP fora do ar"))
+                    .when(emailService).disparaEmail(anyString(), anyString(), anyString());
 
-            assertThatThrownBy(() -> task.executeTask()).isInstanceOf(HttpClientErrorException.class);
+            assertThatThrownBy(() -> task.executeTask()).isInstanceOf(MailSendException.class);
 
             assertThat(meterRegistry.get("crypto.cycle.duration").timer().count()).isEqualTo(1);
+        }
+    }
+
+    @Nested
+    @DisplayName("concorrência")
+    class Concorrencia {
+
+        @Test
+        @DisplayName("as consultas à Binance rodam ao mesmo tempo, não uma depois da outra")
+        void consultasEmParalelo() {
+            // Cada consulta falsa só termina quando AS DUAS já começaram.
+            // Se o código consultasse em sequência, a primeira ficaria esperando a segunda,
+            // que nunca começaria: estouraria o tempo e o símbolo seria ignorado.
+            CountDownLatch ambasComecaram = new CountDownLatch(2);
+            BinancePriceClient clienteFalso = new BinancePriceClient(new RestTemplate(), meterRegistry) {
+                @Override
+                public PriceQuote buscarCotacao(String symbol) {
+                    ambasComecaram.countDown();
+                    try {
+                        if (!ambasComecaram.await(2, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("consultas não rodaram em paralelo");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(e);
+                    }
+                    return new PriceQuote(symbol, new BigDecimal("100"));
+                }
+            };
+            BinanceTask taskComClienteFalso = new BinanceTask(
+                    userAlertRepository,
+                    clienteFalso,
+                    new AlertTriggerService(new PriceAlertService(),
+                            new AlertNotificationService(emailService, REMETENTE), userAlertRepository),
+                    new PriceHistoryService(cryptoPriceRepository, priceCacheService),
+                    meterRegistry);
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com"),
+                    alerta(2, "ETHUSDT", "999999.00", AlertType.UP, "b@test.com")));
+
+            taskComClienteFalso.executeTask();
+
+            // os dois símbolos foram processados, e na ordem original dos alertas
+            assertThat(historicoGravado(2))
+                    .extracting(CryptoPrice::getSymbol)
+                    .containsExactly("BTCUSDT", "ETHUSDT");
         }
     }
 }

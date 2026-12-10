@@ -112,7 +112,9 @@ FETCHES=$(sub "$F_C1" "$F_C0" | awk '{ printf "%d", $1 }')
 CYCLE_MEAN=$(div "$(sub "$T1" "$T0")" "$CYCLES")
 FETCH_MEAN=$(div "$(sub "$F_T1" "$F_T0")" "$FETCHES")
 FETCH_SUM_PER_CYCLE=$(div "$(sub "$F_T1" "$F_T0")" "$CYCLES")
-NON_FETCH_PER_CYCLE=$(sub "$CYCLE_MEAN" "$FETCH_SUM_PER_CYCLE")
+# Quantas requisições, em média, estavam acontecendo ao mesmo tempo durante o ciclo.
+# ~1 = sequencial; acima de 1 = requisições sobrepostas (em paralelo).
+OVERLAP=$(div "$FETCH_SUM_PER_CYCLE" "$CYCLE_MEAN")
 
 # --- 4. relatório --------------------------------------------------------------
 mkdir -p "$OUT_DIR"
@@ -138,12 +140,16 @@ DIRTY=$(git diff --quiet 2>/dev/null && echo "" || echo " (com alterações não
     echo "|---|---|---|---|---|"
     echo "| $(ms "$CYCLE_MEAN") ms | $(ms "$(percentile crypto.cycle.duration 0.5)") ms | $(ms "$(percentile crypto.cycle.duration 0.95)") ms | $(ms "$(percentile crypto.cycle.duration 0.99)") ms | $(ms "$(metric crypto.cycle.duration MAX)") ms |"
     echo
-    echo "Decomposição da média por ciclo:"
+    echo "Rede vs. ciclo:"
     echo
-    echo "| Parte | Tempo médio por ciclo |"
+    echo "| | Por ciclo |"
     echo "|---|---|"
-    echo "| Requisições à Binance (soma dos símbolos) | $(ms "$FETCH_SUM_PER_CYCLE") ms |"
-    echo "| Resto (consulta de alertas, avaliação, Postgres, Redis, logs) | $(ms "$NON_FETCH_PER_CYCLE") ms |"
+    echo "| Soma dos tempos de requisição à Binance | $(ms "$FETCH_SUM_PER_CYCLE") ms |"
+    echo "| Duração média do ciclo | $(ms "$CYCLE_MEAN") ms |"
+    echo "| Sobreposição (soma ÷ duração) | $(awk -v v="$OVERLAP" 'BEGIN { printf "%.2f", v }')× |"
+    echo
+    echo "Sobreposição perto de 1× significa requisições em sequência (o ciclo dura a soma delas)."
+    echo "Acima de 1×, as requisições estão acontecendo ao mesmo tempo."
     echo
     echo "## Requisição à Binance por símbolo (\`crypto.binance.fetch\`)"
     echo
