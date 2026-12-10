@@ -4,7 +4,10 @@
 #
 # Uso:
 #   scripts/benchmark.sh <rotulo> [duracao_segundos] [alertas_por_simbolo]
-#   ex: scripts/benchmark.sh baseline 300 5
+#   ex: scripts/benchmark.sh websocket 300 5
+#
+#   CYCLE_SECONDS: intervalo entre ciclos da versão medida (padrão 1; até a etapa 3 era 10).
+#     ex: CYCLE_SECONDS=10 scripts/benchmark.sh baseline 300 5
 #
 # Pré-requisitos:
 #   - Postgres e Redis no ar (docker compose up -d)
@@ -30,7 +33,8 @@ PER_SYMBOL=${3:-5}
 BASE_URL=${BASE_URL:-http://localhost:8080}
 SYMBOLS=(BTCUSDT ETHUSDT BNBUSDT SOLUSDT XRPUSDT ADAUSDT DOGEUSDT AVAXUSDT LINKUSDT DOTUSDT)
 NEVER_TRIGGERS=99999999
-CYCLE_SECONDS=10
+CYCLE_SECONDS=${CYCLE_SECONDS:-1}
+WARMUP_SECONDS=15
 OUT_DIR="$(cd "$(dirname "$0")/.." && pwd)/docs/benchmark"
 
 CREATED_IDS=()
@@ -56,7 +60,10 @@ percentile() {
     curl -sf "$BASE_URL/actuator/metrics/$1.percentile?tag=phi:$2" | jq -r '.measurements[0].value'
 }
 
-ms() { awk -v v="$1" 'BEGIN { printf "%.1f", v * 1000 }'; }
+# métrica que não existe (ex.: versão sem WebSocket) ou sem dados -> "0"
+metric_or_zero() { local v; v=$(metric "$@" 2>/dev/null || true); [ -n "$v" ] && [ "$v" != "null" ] && echo "$v" || echo 0; }
+
+ms() { case "$1" in ''|null) echo "—" ;; *) awk -v v="$1" 'BEGIN { printf "%.1f", v * 1000 }' ;; esac; }
 div() { awk -v a="$1" -v b="$2" 'BEGIN { if (b == 0) print 0; else printf "%.6f", a / b }'; }
 sub() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.6f", a - b }'; }
 
@@ -85,13 +92,21 @@ for symbol in "${SYMBOLS[@]}"; do
 done
 
 # --- 2. aquecimento + foto inicial ---------------------------------------------
-echo "Aquecimento: esperando $((CYCLE_SECONDS + 2))s para o primeiro ciclo já com a carga..."
-sleep $((CYCLE_SECONDS + 2))
+# Aquecimento fixo: cobre um ciclo de 10s (versões antigas) e, na versão com WebSocket,
+# o tempo de assinar os símbolos novos e receber os primeiros preços.
+echo "Aquecimento: esperando ${WARMUP_SECONDS}s para os ciclos já estarem com a carga..."
+sleep "$WARMUP_SECONDS"
 
 C0=$(metric crypto.cycle.duration COUNT)
 T0=$(metric crypto.cycle.duration TOTAL_TIME)
 F_C0=$(metric crypto.binance.fetch COUNT)
 F_T0=$(metric crypto.binance.fetch TOTAL_TIME)
+WS_SRC0=$(metric_or_zero crypto.price.source COUNT source:websocket)
+REST_SRC0=$(metric_or_zero crypto.price.source COUNT source:rest)
+LAG_C0=$(metric_or_zero crypto.price.lag COUNT)
+LAG_T0=$(metric_or_zero crypto.price.lag TOTAL_TIME)
+WS_MSG0=$(metric_or_zero crypto.binance.ws.messages COUNT)
+WS_REC0=$(metric_or_zero crypto.binance.ws.reconnections COUNT)
 
 # --- 3. medição ----------------------------------------------------------------
 echo "Medindo por ${DURATION}s..."
@@ -101,6 +116,12 @@ C1=$(metric crypto.cycle.duration COUNT)
 T1=$(metric crypto.cycle.duration TOTAL_TIME)
 F_C1=$(metric crypto.binance.fetch COUNT)
 F_T1=$(metric crypto.binance.fetch TOTAL_TIME)
+WS_SRC1=$(metric_or_zero crypto.price.source COUNT source:websocket)
+REST_SRC1=$(metric_or_zero crypto.price.source COUNT source:rest)
+LAG_C1=$(metric_or_zero crypto.price.lag COUNT)
+LAG_T1=$(metric_or_zero crypto.price.lag TOTAL_TIME)
+WS_MSG1=$(metric_or_zero crypto.binance.ws.messages COUNT)
+WS_REC1=$(metric_or_zero crypto.binance.ws.reconnections COUNT)
 
 CYCLES=$(sub "$C1" "$C0" | awk '{ printf "%d", $1 }')
 if [ "$CYCLES" -le 0 ]; then
@@ -115,6 +136,22 @@ FETCH_SUM_PER_CYCLE=$(div "$(sub "$F_T1" "$F_T0")" "$CYCLES")
 # Quantas requisições, em média, estavam acontecendo ao mesmo tempo durante o ciclo.
 # ~1 = sequencial; acima de 1 = requisições sobrepostas (em paralelo).
 OVERLAP=$(div "$FETCH_SUM_PER_CYCLE" "$CYCLE_MEAN")
+
+FROM_WS=$(sub "$WS_SRC1" "$WS_SRC0" | awk '{ printf "%d", $1 }')
+FROM_REST=$(sub "$REST_SRC1" "$REST_SRC0" | awk '{ printf "%d", $1 }')
+LAG_COUNT=$(sub "$LAG_C1" "$LAG_C0" | awk '{ printf "%d", $1 }')
+LAG_MEAN=$(div "$(sub "$LAG_T1" "$LAG_T0")" "$LAG_COUNT")
+WS_MSGS=$(sub "$WS_MSG1" "$WS_MSG0" | awk '{ printf "%d", $1 }')
+WS_RECONNECTS=$(sub "$WS_REC1" "$WS_REC0" | awk '{ printf "%d", $1 }')
+# Atraso médio entre o preço mudar na Binance e o alerta ser avaliado:
+# - com WebSocket: crypto.price.lag (do evento na Binance até o ciclo usar o preço, já inclui
+#   rede e espera pelo ciclo, MEDIDO) + duração do ciclo;
+# - só REST (versões antigas): espera pelo próximo ciclo (metade do intervalo, ESTIMADO) + duração do ciclo.
+if [ "$LAG_COUNT" -gt 0 ]; then
+    DETECT_MEAN=$(awk -v l="$LAG_MEAN" -v c="$CYCLE_MEAN" 'BEGIN { printf "%.6f", l + c }')
+else
+    DETECT_MEAN=$(awk -v i="$CYCLE_SECONDS" -v c="$CYCLE_MEAN" 'BEGIN { printf "%.6f", i / 2 + c }')
+fi
 
 # --- 4. relatório --------------------------------------------------------------
 mkdir -p "$OUT_DIR"
@@ -164,13 +201,28 @@ DIRTY=$(git diff --quiet 2>/dev/null && echo "" || echo " (com alterações não
         echo "| $symbol | $(ms "$p50") ms | $(ms "$p95") ms | $(ms "$max") ms |"
     done
     echo
-    echo "## Latência de detecção (polling)"
+    echo "## Origem do preço"
     echo
-    echo "Com polling a cada ${CYCLE_SECONDS}s, a mudança de preço pode acontecer em qualquer ponto entre dois ciclos."
-    echo "O atraso até a detecção fica entre 0 e ${CYCLE_SECONDS}s, mais o tempo do próprio ciclo:"
+    echo "| | Na janela |"
+    echo "|---|---|"
+    echo "| Cotações vindas do WebSocket (\`crypto.price.source\`) | $FROM_WS |"
+    echo "| Cotações vindas do REST (reserva) | $FROM_REST |"
+    echo "| Preços recebidos pelo WebSocket (\`crypto.binance.ws.messages\`) | $WS_MSGS |"
+    echo "| Reconexões do WebSocket | $WS_RECONNECTS |"
+    echo "| Preços novos usados pelo ciclo | $LAG_COUNT |"
+    echo "| Atraso médio: evento na Binance → ciclo usar o preço (\`crypto.price.lag\`) | $(ms "$LAG_MEAN") ms |"
+    echo "| Atraso p95 | $(ms "$(percentile crypto.price.lag 0.95 2>/dev/null || true)") ms |"
     echo
-    echo "- **Média teórica:** $((CYCLE_SECONDS / 2)) s + $(ms "$CYCLE_MEAN") ms"
-    echo "- **Pior caso teórico:** ${CYCLE_SECONDS} s + $(ms "$(metric crypto.cycle.duration MAX)") ms"
+    echo "## Latência de detecção"
+    echo
+    echo "Tempo entre o preço mudar na Binance e o alerta ser avaliado com ele."
+    echo
+    if [ "$LAG_COUNT" -gt 0 ]; then
+        echo "- **Média (medida):** $(ms "$DETECT_MEAN") ms = $(ms "$LAG_MEAN") ms de atraso até o ciclo usar o preço + $(ms "$CYCLE_MEAN") ms de ciclo"
+        echo "- O atraso é medido com o horário do evento enviado pela Binance (campo \`E\`): depende do relógio da máquina estar sincronizado (NTP)."
+    else
+        echo "- **Média (estimada):** $(ms "$DETECT_MEAN") ms = $((CYCLE_SECONDS * 1000 / 2)) ms de espera pelo próximo ciclo (metade do intervalo de ${CYCLE_SECONDS}s) + $(ms "$CYCLE_MEAN") ms de ciclo"
+    fi
     echo
     echo "## Notas de método"
     echo

@@ -154,3 +154,103 @@ começaria. Validado: com o código propositalmente sequencial, o teste falha.
   passam o tempo esperando.
 - *E se a Binance cair para um símbolo?* Ele é ignorado naquele ciclo, logado e contado;
   os outros são processados normalmente.
+
+---
+
+## Etapa 4 — WebSocket
+
+**O que:** o preço deixou de ser buscado pelo ciclo e passou a ser **empurrado** pela Binance.
+A aplicação mantém uma conexão WebSocket assinando o stream `@miniTicker` de cada símbolo com
+alerta ativo. Cada preço recebido vai para um armazenamento em memória (`LatestPriceStore`).
+O ciclo passou de 10 s para 1 s e lê o último preço da memória, sem rede. O REST da etapa 3
+virou reserva: só é usado quando não há preço do WebSocket.
+
+```
+Coleta        BinancePriceStream  ── WebSocket, recebe preços o tempo todo ──►  LatestPriceStore
+Processamento BinanceTask (1 s)   ── PriceFeedService: WebSocket ou REST ──►  AlertTriggerService
+Distribuição  AlertNotificationService ── e-mail
+```
+
+**Resultado** (mesma máquina, rede e carga das etapas anteriores: 10 símbolos × 5 alertas, 5 min):
+
+| | Baseline | Concorrência | WebSocket |
+|---|---|---|---|
+| Intervalo entre ciclos | 10 s | 10 s | 1 s |
+| Duração média do ciclo | 3.652 ms | 587 ms | **56,5 ms** (p50 11,9 ms) |
+| Requisições REST à Binance em 5 min | 300 | 300 | 44 |
+| Latência de detecção média (preço muda → alerta avaliado) | ~8.650 ms (estimada) | ~5.590 ms (estimada) | **961 ms (medida)** |
+
+- *Latência de detecção* é o número que importa para quem recebe o alerta. Com polling ela é
+  estimada: em média o preço muda na metade do intervalo (5 s) + a duração do ciclo. Com WebSocket
+  ela é **medida**: horário do evento na Binance (campo `E` da mensagem) até o ciclo usar o preço
+  (`crypto.price.lag`, média 904 ms, p95 1.133 ms) + duração do ciclo. Depende do relógio estar
+  sincronizado (NTP; nesta máquina, erro de ~1 ms).
+- Contra o baseline: ciclo **−98,5%**, latência de detecção **−88,9%**.
+- O p95 do ciclo (319 ms) são os ciclos que caíram no REST de reserva (ver limites).
+
+Relatórios: `docs/benchmark/websocket-20261209-2147.md` e, da primeira tentativa,
+`docs/benchmark/websocket-v1-idade-por-simbolo-20261209-2138.md`.
+
+**O erro da primeira versão (e o que ele ensinou)**
+
+Na primeira versão, um preço valia por até 5 s depois de chegar. O benchmark mostrou 21% das
+cotações caindo no REST. Motivo: a Binance só manda mensagem quando o preço **muda**; moedas pouco
+negociadas ficam vários segundos sem mensagem. Ficar sem mensagem não significa "preço velho",
+significa "não mudou". A validade passou a ser **da conexão**, não do preço:
+- enquanto a conexão está viva, o último preço recebido é o preço atual;
+- se a conexão cai, todos os preços são descartados e o REST assume até reconectar;
+- ao cancelar a assinatura de um símbolo, o preço dele é descartado.
+
+Resultado: de 21% para 1,5% das cotações no REST.
+
+**Decisões**
+- *Cliente WebSocket do próprio Java* (`java.net.http`), sem dependência nova. Ele já responde os
+  pings da Binance com pong.
+- *Uma conexão para todos os símbolos*, com `SUBSCRIBE`/`UNSUBSCRIBE` só da diferença a cada ciclo.
+  Todos os símbolos vão numa mensagem só: a Binance limita a 5 mensagens por segundo por conexão.
+- *Reconexão com backoff exponencial* (1 s, 2 s, 4 s… até 60 s) e reassinatura automática.
+  Não martela a Binance enquanto ela está fora.
+- *Detecção de conexão zumbi.* O TCP pode continuar "aberto" sem chegar nada. A Binance manda ping
+  a cada ~20 s; se passar 60 s sem mensagem nem ping, a conexão é derrubada e refeita.
+- *Último preço em memória, não no Redis.* É escrito a cada mensagem e lido a cada ciclo; no Redis
+  seriam idas e voltas de rede nas duas pontas. `ConcurrentHashMap` porque quem escreve (thread do
+  WebSocket) não é quem lê (thread do ciclo).
+- *Ciclo continua existindo* (em vez de avaliar os alertas a cada mensagem). O ciclo lê os alertas
+  ativos do banco uma vez por segundo; avaliar a cada mensagem exigiria manter os alertas em memória
+  e invalidar quando a API muda algum. 1 s de espera máxima é um bom preço pela simplicidade.
+- *Histórico no Postgres continua a cada 10 s por símbolo.* Gravar a cada ciclo de 1 s multiplicaria
+  a tabela por 10 sem ganho. O Redis (último preço) é atualizado a cada ciclo.
+- *Relógio injetável* (`Clock`): os testes controlam o tempo em vez de depender de `sleep`.
+
+**Testes**
+- `BinancePriceStreamTest`: um WebSocket falso anota o que foi enviado, e o teste faz o papel da
+  Binance chamando o listener. Cobre assinatura só da diferença, mensagem em pedaços, reconexão
+  quando cai, nova tentativa quando não conecta, conexão zumbi, ping mantendo a conexão viva e
+  descarte dos preços ao cair.
+- `BinanceTaskTest`: preço do WebSocket usado sem nenhuma requisição REST; REST quando não há
+  preço; mistura dos dois no mesmo ciclo; histórico espaçado com ciclo de 1 s.
+- Validado com mutações: desligar o descarte ao cair, o vigia de conexão zumbi, o ping como
+  atividade, a assinatura só da diferença ou o uso do WebSocket faz algum teste falhar.
+
+**Limites conhecidos**
+- Símbolo recém-assinado e pouco negociado fica no REST até a primeira mensagem chegar (no
+  benchmark, quase todas as 44 requisições REST foram do DOTUSDT). Melhoria possível: guardar o
+  preço do REST no store quando a conexão está viva e o símbolo já foi assinado.
+- Símbolo inexistente (ex.: `XXXUSDT`) nunca recebe mensagem, então vai ao REST todo ciclo
+  (1 por segundo) e falha. O certo é validar o símbolo ao criar o alerta.
+- Cada instância da aplicação abre sua própria conexão. Tudo bem para a coleta; o problema de
+  várias instâncias é o **processamento** (e-mail duplicado), que é a próxima etapa.
+
+**Perguntas prováveis**
+- *Por que WebSocket?* Com polling a cada 10 s, o preço podia mudar e o alerta só ser avaliado
+  até 10 s depois, e cada ciclo custava 10 requisições. Com WebSocket a Binance avisa quando muda:
+  a detecção caiu de ~8,6 s para ~1 s em média, e as requisições de 300 para 44 em 5 min.
+- *E se o WebSocket cair?* Os preços em memória são descartados, o ciclo cai no REST em paralelo
+  (etapa 3) e a conexão é refeita com backoff. O alerta continua funcionando, só mais devagar.
+- *Como sabe que a conexão está viva se a moeda não mudou de preço?* Pelos pings da Binance a cada
+  ~20 s. 60 s sem nada é conexão zumbi.
+- *Por que não avaliar o alerta direto quando a mensagem chega?* Daria para ganhar até 1 s, mas
+  exigiria manter os alertas em memória e sincronizar com a API. O ciclo de 1 s é mais simples e o
+  ganho seria pequeno perto do ~1 s que o preço já leva para chegar.
+- *Como mediu a latência?* A Binance manda o horário do evento em cada mensagem. A diferença até o
+  ciclo usar o preço é registrada num `Timer` do Micrometer, só na primeira vez que cada preço é usado.

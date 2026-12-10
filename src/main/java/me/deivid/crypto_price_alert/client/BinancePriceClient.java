@@ -13,8 +13,11 @@ import java.math.BigDecimal;
 import java.time.Duration;
 
 /**
- * Responsabilidade única: buscar a cotação atual de um símbolo na Binance.
- * Motivo para mudar: a forma de coletar preço (REST hoje, WebSocket no roadmap).
+ * Responsabilidade única: buscar a cotação atual de um símbolo na Binance via REST.
+ * Motivo para mudar: a API REST da Binance.
+ *
+ * Desde a etapa 4 é a RESERVA: o preço normalmente vem do WebSocket (BinancePriceStream),
+ * e esta consulta só acontece quando não há preço recente dele.
  */
 @Component
 public class BinancePriceClient {

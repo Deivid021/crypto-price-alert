@@ -16,12 +16,17 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
 import org.springframework.mail.MailSendException;
+import me.deivid.crypto_price_alert.RelogioControlado;
 import me.deivid.crypto_price_alert.client.BinancePriceClient;
+import me.deivid.crypto_price_alert.client.BinancePriceStream;
+import me.deivid.crypto_price_alert.client.LatestPriceStore;
 import me.deivid.crypto_price_alert.dto.PriceQuote;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
 
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +59,10 @@ import static org.springframework.http.HttpMethod.GET;
  *
  * Defeitos já corrigidos:
  * - Etapa 3 (concorrência): erro da Binance em um símbolo não derruba mais o ciclo.
+ *
+ * Etapa 4 (WebSocket): o preço passa a vir do WebSocket quando há um recente. Os testes das
+ * etapas anteriores continuam valendo para o caminho REST (o store começa vazio, então tudo
+ * cai no REST); o grupo "origem do preço" cobre o caminho do WebSocket.
  */
 @ExtendWith(MockitoExtension.class)
 class BinanceTaskTest {
@@ -65,8 +74,14 @@ class BinanceTaskTest {
     @Mock private UserAlertRepository userAlertRepository;
     @Mock private EmailService emailService;
     @Mock private PriceCacheService priceCacheService;
+    @Mock private BinancePriceStream priceStream;   // a conexão real é testada no BinancePriceStreamTest
+
+    private static final Duration IDADE_MAXIMA = Duration.ofSeconds(5);
+    private static final Duration INTERVALO_HISTORICO = Duration.ofSeconds(10);
 
     private SimpleMeterRegistry meterRegistry;
+    private RelogioControlado relogio;
+    private LatestPriceStore latestPrices;
     private BinanceTask task;
     private MockRestServiceServer binance;
 
@@ -76,19 +91,25 @@ class BinanceTaskTest {
         // (banco, e-mail, cache, HTTP). Assim estes testes continuam verificando o
         // comportamento do ciclo inteiro, não a estrutura interna.
         meterRegistry = new SimpleMeterRegistry();
+        relogio = new RelogioControlado();
+        latestPrices = new LatestPriceStore(relogio);
         RestTemplate restTemplate = new RestTemplate();
         // As consultas agora rodam em paralelo: a ordem em que as requisições chegam
         // ao servidor falso não é garantida, então não exigimos ordem.
         binance = MockRestServiceServer.bindTo(restTemplate).ignoreExpectOrder(true).build();
 
-        task = new BinanceTask(
+        task = montarTask(new BinancePriceClient(restTemplate, meterRegistry));
+    }
+
+    private BinanceTask montarTask(BinancePriceClient restClient) {
+        return new BinanceTask(
                 userAlertRepository,
-                new BinancePriceClient(restTemplate, meterRegistry),
+                new PriceFeedService(priceStream, latestPrices, restClient, meterRegistry, relogio, IDADE_MAXIMA),
                 new AlertTriggerService(
                         new PriceAlertService(),   // regra pura: usamos a implementação real
                         new AlertNotificationService(emailService, REMETENTE),
                         userAlertRepository),
-                new PriceHistoryService(cryptoPriceRepository, priceCacheService),
+                new PriceHistoryService(cryptoPriceRepository, priceCacheService, INTERVALO_HISTORICO, relogio),
                 meterRegistry
         );
     }
@@ -113,6 +134,11 @@ class BinanceTaskTest {
                         MediaType.APPLICATION_JSON));
     }
 
+    // Preço chegando pelo WebSocket, gerado na Binance "agora" (no relógio do teste).
+    private void webSocketEntrega(String symbol, String preco) {
+        latestPrices.atualizar(new PriceQuote(symbol, new BigDecimal(preco)), relogio.instant());
+    }
+
     private List<CryptoPrice> historicoGravado(int vezes) {
         ArgumentCaptor<CryptoPrice> captor = ArgumentCaptor.forClass(CryptoPrice.class);
         verify(cryptoPriceRepository, times(vezes)).save(captor.capture());
@@ -130,6 +156,7 @@ class BinanceTaskTest {
 
         binance.verify();   // nenhuma requisição esperada, nenhuma feita
         verifyNoInteractions(cryptoPriceRepository, emailService, priceCacheService);
+        verify(priceStream).acompanhar(List.of());   // nada para acompanhar: cancela as assinaturas
     }
 
     @Nested
@@ -364,13 +391,7 @@ class BinanceTaskTest {
                     return new PriceQuote(symbol, new BigDecimal("100"));
                 }
             };
-            BinanceTask taskComClienteFalso = new BinanceTask(
-                    userAlertRepository,
-                    clienteFalso,
-                    new AlertTriggerService(new PriceAlertService(),
-                            new AlertNotificationService(emailService, REMETENTE), userAlertRepository),
-                    new PriceHistoryService(cryptoPriceRepository, priceCacheService),
-                    meterRegistry);
+            BinanceTask taskComClienteFalso = montarTask(clienteFalso);
             when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
                     alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com"),
                     alerta(2, "ETHUSDT", "999999.00", AlertType.UP, "b@test.com")));
@@ -381,6 +402,122 @@ class BinanceTaskTest {
             assertThat(historicoGravado(2))
                     .extracting(CryptoPrice::getSymbol)
                     .containsExactly("BTCUSDT", "ETHUSDT");
+        }
+    }
+
+    @Nested
+    @DisplayName("origem do preço (WebSocket com REST de reserva)")
+    class OrigemDoPreco {
+
+        @Test
+        @DisplayName("o ciclo pede ao WebSocket para acompanhar os símbolos dos alertas ativos")
+        void acompanhaSimbolosAtivos() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com"),
+                    alerta(2, "BTCUSDT", "999999.00", AlertType.UP, "b@test.com"),
+                    alerta(3, "ETHUSDT", "999999.00", AlertType.UP, "c@test.com")));
+            binanceResponde("BTCUSDT", "95000.00000000");
+            binanceResponde("ETHUSDT", "2500.00000000");
+
+            task.executeTask();
+
+            verify(priceStream).acompanhar(List.of("BTCUSDT", "ETHUSDT"));
+        }
+
+        @Test
+        @DisplayName("preço recente do WebSocket: usa ele, sem nenhuma requisição REST, e o alerta dispara")
+        void usaPrecoDoWebSocket() {
+            UserAlert alert = alerta(1, "BTCUSDT", "90000.00", AlertType.UP, "user@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(alert));
+            webSocketEntrega("BTCUSDT", "95000.00000000");
+            relogio.avancar(Duration.ofMillis(400));
+
+            task.executeTask();
+
+            binance.verify();   // nenhuma requisição esperada, nenhuma feita
+            verify(emailService).disparaEmail(anyString(), eq("user@test.com"), anyString());
+            assertThat(alert.isActive()).isFalse();
+            assertThat(historicoGravado(1).get(0).getPrice()).isEqualByComparingTo("95000");
+            assertThat(meterRegistry.get("crypto.price.source").tag("source", "websocket").counter().count())
+                    .isEqualTo(1);
+            // atraso = do evento na Binance até o ciclo usar o preço
+            assertThat(meterRegistry.get("crypto.price.lag").timer().totalTime(TimeUnit.MILLISECONDS))
+                    .isEqualTo(400);
+        }
+
+        @Test
+        @DisplayName("o atraso é medido só quando o preço é novo, não a cada ciclo que reusa o mesmo preço")
+        void atrasoSoDePrecoNovo() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com")));
+            webSocketEntrega("BTCUSDT", "95000");
+
+            task.executeTask();
+            relogio.avancar(Duration.ofSeconds(1));
+            task.executeTask();   // mesmo preço (a Binance não mandou nada novo: não mudou)
+            webSocketEntrega("BTCUSDT", "95001");
+            task.executeTask();
+
+            assertThat(meterRegistry.get("crypto.price.source").tag("source", "websocket").counter().count())
+                    .isEqualTo(3);
+            assertThat(meterRegistry.get("crypto.price.lag").timer().count()).isEqualTo(2);
+        }
+
+        @Test
+        @DisplayName("preço do WebSocket mais velho que a trava de segurança: ignora e consulta via REST")
+        void precoVelhoCaiNoRest() {
+            UserAlert alert = alerta(1, "BTCUSDT", "90000.00", AlertType.UP, "user@test.com");
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(alert));
+            webSocketEntrega("BTCUSDT", "80000.00000000");
+            relogio.avancar(IDADE_MAXIMA.plusMillis(1));
+            binanceResponde("BTCUSDT", "95000.00000000");
+
+            task.executeTask();
+
+            binance.verify();
+            // disparou com o preço do REST (95000), não com o velho do WebSocket (80000)
+            verify(emailService).disparaEmail(REMETENTE, "user@test.com",
+                    "Seu alerta para a moeda BTCUSDT bateu o preço definido de 95000.00000000");
+            assertThat(meterRegistry.get("crypto.price.source").tag("source", "rest").counter().count())
+                    .isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("um símbolo com preço no WebSocket e outro sem: só o sem preço vai ao REST")
+        void misturaWebSocketERest() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com"),
+                    alerta(2, "ETHUSDT", "999999.00", AlertType.UP, "b@test.com")));
+            webSocketEntrega("BTCUSDT", "95000.00000000");
+            binanceResponde("ETHUSDT", "2500.00000000");   // só ETH é esperado no REST
+
+            task.executeTask();
+
+            binance.verify();
+            assertThat(historicoGravado(2))
+                    .extracting(CryptoPrice::getSymbol)
+                    .containsExactly("BTCUSDT", "ETHUSDT");
+        }
+    }
+
+    @Nested
+    @DisplayName("histórico com ciclo de 1s")
+    class Historico {
+
+        @Test
+        @DisplayName("grava no Postgres no máximo uma vez a cada 10s por símbolo; o Redis é atualizado todo ciclo")
+        void historicoEspacado() {
+            when(userAlertRepository.findByActiveTrue()).thenReturn(List.of(
+                    alerta(1, "BTCUSDT", "999999.00", AlertType.UP, "a@test.com")));
+
+            for (int segundo = 0; segundo <= 10; segundo++) {   // 11 ciclos: t = 0s, 1s, ..., 10s
+                webSocketEntrega("BTCUSDT", "95000");
+                task.executeTask();
+                relogio.avancar(Duration.ofSeconds(1));
+            }
+
+            historicoGravado(2);   // t = 0s e t = 10s
+            verify(priceCacheService, times(11)).savePrice(eq("BTCUSDT"), any());
         }
     }
 }

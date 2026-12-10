@@ -6,7 +6,7 @@ Você cadastra um alerta com o par (`BTCUSDT`), o preço-limite e a direção: `
 
 ## Como funciona
 
-O usuário cadastra os alertas pela API. A cada 10 segundos, um ciclo de monitoramento roda para cada moeda que tem alerta ativo:
+O usuário cadastra os alertas pela API. A aplicação mantém uma conexão WebSocket com a Binance e recebe o preço de cada moeda com alerta ativo assim que ele muda. A cada segundo, um ciclo avalia os alertas com o último preço recebido (se a conexão cair, o preço é buscado via REST até ela voltar):
 
 ![Fluxo do Crypto Price Alert](docs/fluxo_cripto_price.png)
 

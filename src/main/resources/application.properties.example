@@ -22,3 +22,12 @@ spring.mail.properties.mail.smtp.starttls.enable=true
 
 spring.data.redis.host=localhost
 spring.data.redis.port=6379
+
+# Opcionais (os valores abaixo já são o padrão)
+# Intervalo entre ciclos de avaliação dos alertas
+#crypto.cycle.interval-ms=1000
+# WebSocket da Binance; max-age é só uma trava de segurança (a validade do preço vem da conexão estar viva)
+#crypto.binance.websocket.url=wss://stream.binance.com:9443/ws
+#crypto.binance.websocket.max-age=5m
+# Um registro de histórico no Postgres por símbolo a cada
+#crypto.history.interval=10s
