@@ -6,15 +6,29 @@ Você cadastra um alerta com o par (`BTCUSDT`), o preço-limite e a direção: `
 
 ## Como funciona
 
-O usuário cadastra os alertas pela API. A aplicação mantém uma conexão WebSocket com a Binance e recebe o preço de cada moeda com alerta ativo assim que ele muda. A cada segundo, um ciclo avalia os alertas com o último preço recebido (se a conexão cair, o preço é buscado via REST até ela voltar):
+O usuário cadastra os alertas pela API. A aplicação mantém uma conexão WebSocket com a Binance e recebe o preço de cada moeda com alerta ativo assim que ele muda. A cada segundo, um ciclo avalia os alertas com o último preço recebido. Se a conexão cair, o preço é buscado via REST até ela voltar.
 
 ![Fluxo do Crypto Price Alert](docs/fluxo_cripto_price.png)
 
 Cada alerta dispara uma vez só: depois do e-mail ele é desativado e pode ser reativado pela API.
 
+A aplicação pode rodar em várias instâncias. Todas atendem a API, mas só uma, a líder, avalia os alertas, para nenhum e-mail sair duplicado. A liderança fica registrada no Redis com prazo de validade: se a líder cair, outra assume sozinha.
+
+## Desempenho
+
+Medido com a mesma carga (10 moedas, 50 alertas) antes e depois de cada mudança:
+
+| | Antes | Agora |
+|---|---|---|
+| Tempo do ciclo | 3,65 s | 56 ms |
+| Tempo entre o preço mudar e o alerta ser avaliado | ~8,6 s | ~1 s |
+| Requisições à Binance em 5 min | 300 | 44 |
+
+O histórico das medições e o porquê de cada decisão estão em [`docs/decisoes`](docs/decisoes/README.md).
+
 ## Stack
 
-Java 21 · Spring Boot 3.5 · PostgreSQL 16 · Redis 7 · Spring Mail · Micrometer · JUnit 5 · Docker Compose
+Java 21 · Spring Boot 3.5 · WebSocket · PostgreSQL 16 · Redis 7 · Spring Mail · Micrometer · JUnit 5 · Docker Compose
 
 ## API
 
@@ -62,11 +76,20 @@ A API sobe em `http://localhost:8080`.
 ./mvnw test
 ```
 
-Para medir o tempo do ciclo com uma carga controlada:
+Para medir o desempenho com uma carga controlada:
 
 ```bash
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=benchmark
-scripts/benchmark.sh baseline 300 5
+scripts/benchmark.sh websocket 300 5
 ```
+
+Para testar duas instâncias rodando juntas (sem e-mail duplicado e com troca de líder quando uma cai):
+
+```bash
+docker compose --profile mail up -d
+scripts/teste-multi-instancia.sh
+```
+
+Esse teste usa o [Mailpit](https://mailpit.axllent.org/), que recebe os e-mails em vez de enviá-los (interface em `http://localhost:8025`).
 
 Os relatórios ficam em `docs/benchmark/`.
